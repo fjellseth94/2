@@ -1,7 +1,10 @@
-import streamlit as st
-import requests
-import pandas as pd
+import os
 import time
+
+import pandas as pd
+import requests
+import streamlit as st
+import yfinance as yf
 
 st.set_page_config(page_title="MNQ Trading Bias Dashboard", layout="wide")
 st.title("📊 MNQ Intraday Bias Dashboard")
@@ -10,33 +13,43 @@ st.title("📊 MNQ Intraday Bias Dashboard")
 if "last_refresh" not in st.session_state:
     st.session_state.last_refresh = time.time()
 
-# 🔑 PASTE YOUR FREE FINNHUB API KEY HERE
-API_KEY = "d81g1c9r01qler4i6qkgd81g1c9r01qler4i6ql0"
+# 🔑 Finnhub API key: set FINNHUB_API_KEY as an environment variable or Streamlit secret
+def load_api_key():
+    key = os.environ.get("FINNHUB_API_KEY")
+    if key:
+        return key
+    try:
+        return st.secrets["FINNHUB_API_KEY"]
+    except (KeyError, FileNotFoundError):
+        return None
+
+API_KEY = load_api_key()
+if not API_KEY:
+    st.error("Finnhub API key missing. Set FINNHUB_API_KEY as described in the README.")
+    st.stop()
 
 # 1. Macro Indicators Section
 st.header("🌐 Global Macro Sentiment")
 
 @st.cache_data(ttl=60)
 def fetch_macro_data():
-    # Fetching US 10-Year Treasury Yield via Finnhub indices tracking
-    url = f"https://finnhub.io^TNX&token={API_KEY}"
+    # US 10-Year Treasury Yield from Yahoo Finance (index quotes are not on Finnhub's free plan)
     try:
-        res = requests.get(url).json()
-        if "c" in res and res["c"] != 0:
-            price_now = float(res["c"])
-            prev_close = float(res["pc"])
-            pct_change = ((price_now - prev_close) / prev_close) * 100
-            return price_now, pct_change
+        info = yf.Ticker("^TNX").fast_info
+        price_now = float(info["lastPrice"])
+        prev_close = float(info["previousClose"])
     except Exception:
-        pass
-    return None, None
+        return None, None
+    if not (price_now > 0 and prev_close > 0):
+        return None, None
+    return price_now, ((price_now - prev_close) / prev_close) * 100
 
 curr_yield, yield_chg = fetch_macro_data()
 
 if curr_yield is not None:
     st.metric(label="US 10-Year Treasury Yield", value=f"{curr_yield:.2f}%", delta=f"{yield_chg:+.2f}%")
 else:
-    st.warning("Bond macro data initializing or loading...")
+    st.warning("Treasury yield data unavailable.")
 
 # 2. Big Tech Watchlist Section
 st.header("🍏 Big Tech Market Weight (Nasdaq-100 Drivers)")
@@ -50,26 +63,40 @@ tech_tickers = {
     "META": "Meta Platforms"
 }
 
+def fetch_quote(ticker):
+    """Return (price, % change from previous close), or (None, None) if unavailable."""
+    try:
+        res = requests.get(
+            "https://finnhub.io/api/v1/quote",
+            params={"symbol": ticker},
+            headers={"X-Finnhub-Token": API_KEY},
+            timeout=10,
+        )
+        res.raise_for_status()
+        quote = res.json()
+        price_now = float(quote["c"])
+        prev_close = float(quote["pc"])
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        return None, None
+    # Finnhub returns zeros when it has no quote for a symbol
+    if not (price_now > 0 and prev_close > 0):
+        return None, None
+    return price_now, ((price_now - prev_close) / prev_close) * 100
+
 @st.cache_data(ttl=60)
 def fetch_stock_data():
     data_list = []
     green_count = 0
     red_count = 0
+    missing = []
     
     for ticker, name in tech_tickers.items():
-        url = f"https://finnhub.io{ticker}&token={API_KEY}"
-        try:
-            res = requests.get(url).json()
-            if "c" in res and res["c"] != 0:
-                price_now = float(res["c"])
-                prev_close = float(res["pc"])
-                pct_change = ((price_now - prev_close) / prev_close) * 100
-            else:
-                price_now, pct_change = 0.0, 0.0
-        except Exception:
-            price_now, pct_change = 0.0, 0.0
+        price_now, pct_change = fetch_quote(ticker)
+        available = price_now is not None
 
-        if pct_change > 0:
+        if not available:
+            missing.append(ticker)
+        elif pct_change > 0:
             green_count += 1
         elif pct_change < 0:
             red_count += 1
@@ -77,13 +104,13 @@ def fetch_stock_data():
         data_list.append({
             "Ticker": ticker,
             "Company": name,
-            "Price": f"${price_now:.2f}",
-            "Daily Change (%)": f"{pct_change:+.2f}%",
+            "Price": f"${price_now:.2f}" if available else "Unavailable",
+            "Daily Change (%)": f"{pct_change:+.2f}%" if available else "Unavailable",
             "raw_pct": pct_change
         })
-    return pd.DataFrame(data_list), green_count, red_count
+    return pd.DataFrame(data_list), green_count, red_count, missing
 
-df, green_count, red_count = fetch_stock_data()
+df, green_count, red_count, missing = fetch_stock_data()
 
 # Render table layout without the annoying left-side index numbers (0, 1, 2...)
 if not df.empty:
@@ -93,7 +120,9 @@ else:
 
 # 3. Market Bias System Execution Output
 st.header("⚡ Intraday MNQ Directional Bias")
-if green_count == 6:
+if missing:
+    st.error(f"NO BIAS: Quotes unavailable for {', '.join(missing)}. A bias needs all 6 Tech giants.")
+elif green_count == 6:
     st.success("🟢 STRONGLY BULLISH: All 6 Tech giants are green. Focus strictly on MNQ long setups.")
 elif red_count == 6:
     st.error("🔴 STRONGLY BEARISH: All 6 Tech giants are red. Focus strictly on MNQ short setups.")
